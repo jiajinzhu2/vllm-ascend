@@ -12,9 +12,10 @@ from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
-from vllm_ascend.models.hy_v4_flash import dfly_speculator
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
+from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
+from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
 
 requires_triton_interpreter = pytest.mark.skipif(
     os.environ.get("TRITON_INTERPRET") != "1", reason="requires CPU Triton interpreter"
@@ -22,7 +23,7 @@ requires_triton_interpreter = pytest.mark.skipif(
 
 
 def make_speculator(capacity=3):
-    spec = object.__new__(dfly_speculator.FlashDFlySpeculator)
+    spec = object.__new__(dfly_speculator.AscendFlashDFlySpeculator)
     parallel = SimpleNamespace(
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
@@ -79,7 +80,7 @@ def make_speculator(capacity=3):
 
 def test_local_tp1_draft_can_capture_without_changing_target(monkeypatch):
     spec = make_speculator()
-    monkeypatch.setattr(dfly_speculator, "DFlyAclGraphManager", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: "private-pool")
     spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
     assert spec.cudagraph_manager is not None
@@ -107,7 +108,7 @@ def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch
 
     monkeypatch.setattr(dfly_speculator.DraftModelSpeculator, "__init__", base_init)
     monkeypatch.setattr(lmhead_tp_utils, "lmhead_tp_enable", lambda: False)
-    spec = dfly_speculator.FlashDFlySpeculator(target.vllm_config, torch.device("cpu"))
+    spec = dfly_speculator.AscendFlashDFlySpeculator(target.vllm_config, torch.device("cpu"))
     assert spec._draft_vllm_config.model_config is draft_model_config
     assert spec._draft_vllm_config.parallel_config is not target.speculative_config.draft_parallel_config
     assert spec._draft_vllm_config.parallel_config.is_moe_model is False
@@ -179,7 +180,7 @@ def test_single_dp_replica_retains_existing_tp_graph_support(monkeypatch):
     spec.dp_size = spec.vllm_config.parallel_config.data_parallel_size = 1
     spec.vllm_config.parallel_config.tensor_parallel_size = 4
     spec.vllm_config.additional_config.clear()
-    monkeypatch.setattr(dfly_speculator, "DFlyAclGraphManager", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: "private-pool")
     spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
     assert spec.cudagraph_manager is not None
@@ -313,7 +314,8 @@ def test_c8_metadata_buffers_survive_batch_shrink_and_keep_padding_invalid():
 
 
 @requires_triton_interpreter
-def test_capture_prepares_metadata_outside_model_graph(monkeypatch):
+@pytest.mark.parametrize("sync_vocab", [False, True])
+def test_capture_prepares_metadata_outside_model_graph(monkeypatch, sync_vocab):
     spec = make_speculator()
     state = {"switched": False, "in_graph": False}
     desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 18, 3)
@@ -345,19 +347,27 @@ def test_capture_prepares_metadata_outside_model_graph(monkeypatch):
         assert spec.input_buffers.is_padding[:count].all()
         calls.append("model")
 
-    def capture(factory, **kwargs):
+    def capture(manager, factory, *, progress_bar_desc, stream):
         assert state["switched"]
+        assert stream == ("vocab-capture-stream" if sync_vocab else None)
         forward = factory(desc, False)
         state["in_graph"] = True
         forward(CUDAGraphMode.FULL)
         state["in_graph"] = False
 
-    monkeypatch.setattr(dfly_speculator, "communicator_switch", switch)
-    monkeypatch.setattr(dfly_speculator, "model_capture_wrapper", lambda *args: nullcontext())
+    monkeypatch.setattr(dfly_aclgraph, "communicator_switch", switch)
+    monkeypatch.setattr(dfly_aclgraph, "model_capture_wrapper", lambda *args: nullcontext())
+    monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "capture", capture)
+    monkeypatch.setattr(torch.npu, "Stream", lambda *, device: "vocab-capture-stream")
+    spec._requires_dp_vocab_sync = lambda: sync_vocab
     spec._prepare_query = checked_prepare
     spec._query_attention_state = checked_metadata
     spec._run_query_model = model
-    spec.cudagraph_manager = SimpleNamespace(needs_capture=lambda: True, capture=capture)
+    manager = object.__new__(dfly_aclgraph.DFlyAclGraphManager)
+    manager.speculator = spec
+    manager.device = spec.device
+    manager.needs_capture = lambda: True
+    spec.cudagraph_manager = manager
     spec.capture()
     assert calls == ["prepare", "metadata", "model"]
 
@@ -486,7 +496,7 @@ def test_memory_profile_keeps_mrope_shape_before_attention_binding():
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
 def test_idle_vocab_replica_uses_the_same_draft_bucket_and_masks_output(mode):
-    spec = object.__new__(dfly_speculator.FlashDFlySpeculator)
+    spec = object.__new__(dfly_speculator.AscendFlashDFlySpeculator)
     spec.num_query_per_req = 6
     spec.query_capacity = 4
     spec.max_num_tokens = 24
@@ -528,7 +538,7 @@ def test_idle_vocab_replica_uses_the_same_draft_bucket_and_masks_output(mode):
 
 
 def test_dfly_greedy_draft_routes_logits_through_lmhead_tp(monkeypatch):
-    spec = object.__new__(dfly_speculator.FlashDFlySpeculator)
+    spec = object.__new__(dfly_speculator.AscendFlashDFlySpeculator)
     spec.num_query_per_req = 3
     spec.num_speculative_steps = 2
     spec.use_local_argmax_reduction = False
@@ -566,7 +576,7 @@ def test_dp_graph_allows_group_aligned_vocab_collectives(monkeypatch, shard):
             tp_size=4,
             token_exchange_group=SimpleNamespace(world_size=4),
         )
-    monkeypatch.setattr(dfly_speculator, "DFlyAclGraphManager", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "__init__", lambda *a, **kw: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: "private-pool")
     assert spec._requires_dp_vocab_sync()
     spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)

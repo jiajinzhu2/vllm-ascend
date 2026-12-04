@@ -62,6 +62,10 @@ sampling mixin. The group uses the DP request bound to select a common graph
 bucket, including masked idle ranks. A request bound outside the capture
 sizes takes the eager path on all ranks in the group.
 
+The MRV2 DFly speculator and ACLGraph manager live under
+`vllm_ascend/worker/v2/spec_decode/dfly/`. The draft layers and weight mapping
+live in `vllm_ascend/models/hy_v4_flash/dfly.py`.
+
 ## Mixed serving
 
 The single-service launcher starts one scheduler and uses local KV for both

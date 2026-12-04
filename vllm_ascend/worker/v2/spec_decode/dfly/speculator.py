@@ -15,16 +15,15 @@ from vllm.models.hy_v4.nvidia.dfly_speculator import DFlyProposeInputs
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_dtype
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.models.hy_v4_flash.dfly import CHECKPOINT_PREFIX, MODEL_PREFIX, FlashDFlyDraft
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
-from vllm_ascend.worker.v2.aclgraph_utils import model_capture_wrapper
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
-from vllm_ascend.worker.v2.utils import communicator_switch
 
-from .dfly import CHECKPOINT_PREFIX, MODEL_PREFIX, FlashDFlyDraft
+from .aclgraph import DFlyAclGraphManager
 
 logger = init_logger_ascend(__name__)
 
@@ -177,15 +176,7 @@ def build_reuse_indices(target_rows, anchor, width, window, active):
     return result.masked_fill(~active[:, None, None], -1)
 
 
-class DFlyAclGraphManager(CudaGraphManager):
-    def _capture_stream(self, desc):
-        # Vocab collectives must capture on the graph manager's explicit stream.
-        if desc.num_ubatches == 1 and self.capture_stream is not None:
-            return self.capture_stream
-        return super()._capture_stream(desc)
-
-
-class FlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator):
+class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator):
     can_reuse_target_attn_metadata = False
 
     def __init__(self, vllm_config, device):
@@ -299,10 +290,9 @@ class FlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator):
             self.device,
             CUDAGraphMode.FULL_DECODE_ONLY,
             {width: max_reqs},
+            self,
             decode_request_sizes=graph_batches,
         )
-        # Keep target-derived hidden/topk storage independent of draft outputs.
-        self.cudagraph_manager.pool = torch.npu.graph_pool_handle()
         if self.dp_size > 1:
             logger.info(
                 "HYV4 DFly DP ACLGraph enabled for %d replicas; capture request sizes: %s.",
@@ -357,9 +347,7 @@ class FlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator):
             metadata = self._query_attention_state(desc, 0, None)
             return lambda mode: self._run_query_model(desc.num_tokens, metadata, mode)
 
-        with communicator_switch(), model_capture_wrapper(self, False):
-            stream = torch.npu.Stream(device=self.device) if self._requires_dp_vocab_sync() else None
-            manager.capture(create_forward_fn, progress_bar_desc="Capturing HYV4 DFly ACLGraphs", stream=stream)
+        manager.capture(create_forward_fn)
 
     def _prepare_query(self, inputs: DFlyProposeInputs | None, num_reqs: int, padded_batch: int) -> None:
         buffers = self.input_buffers
