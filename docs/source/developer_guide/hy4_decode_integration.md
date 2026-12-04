@@ -49,6 +49,19 @@ The KV cache retains HY4's native packed FP8 C8 layout and Mooncake transfer
 contract. DFly loads the checkpoint's quantization description before mapping
 its layer names, so a model-wide W4 recipe does not quantize `FLOAT` draft layers.
 
+### DFly execution
+
+Use `--speculative-config '{"method":"dfly","num_speculative_tokens":5}'`
+to enable the checkpoint's embedded draft. The Ascend speculator uses
+upstream query preparation and draft sampling for accepted rows, positions
+and padding. Ascend supplies the packed C8 KV and IndexPool bindings and
+keeps the draft's temporary query KV separate from the target cache.
+
+Under fine-grained LM head TP, draft logits pass through the shared Ascend
+sampling mixin. The group uses the DP request bound to select a common graph
+bucket, including masked idle ranks. A request bound outside the capture
+sizes takes the eager path on all ranks in the group.
+
 ## Mixed serving
 
 The single-service launcher starts one scheduler and uses local KV for both
@@ -67,7 +80,7 @@ that a prefill and a decode ran in the same iteration.
 
 | Additional-config key | Default | Supported path |
 | --- | --- | --- |
-| `hy4flash_dfly_dp_graph` | `false` | Local TP1/DP Draft graph with DFly and `FULL_DECODE_ONLY`; input preparation stays outside the graph. |
+| `hy4flash_dfly_dp_graph` | `false` | TP1/DP draft graph with DFly and `FULL_DECODE_ONLY`, including fine-grained LM head TP. |
 
 Paged IndexPool selection and compact C8 sparse/sliding-window attention are
 selected automatically for supported PD Decode batches. Remove the retired
