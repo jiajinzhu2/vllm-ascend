@@ -56,6 +56,23 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 )
 
 
+def _greedy_argmax(logits: torch.Tensor) -> torch.Tensor:
+    # Reuse vLLM's NaN handling and first-index tie breaking. Larger tiles reduce
+    # the number of partial results for the serial Markov sampling steps on A3.
+    from vllm.triton_utils import triton
+    from vllm.v1.worker.gpu.sample.greedy_argmax import _argmax_finish, _argmax_partial
+
+    rows, vocab = logits.shape
+    block = 16384
+    splits = triton.cdiv(vocab, block)
+    values = logits.new_empty((rows, splits), dtype=torch.float32)
+    indices = logits.new_empty((rows, splits), dtype=torch.int32)
+    out = logits.new_empty((rows,), dtype=torch.int64)
+    _argmax_partial[(rows, splits)](logits, values, indices, vocab, logits.stride(0), splits, block)
+    _argmax_finish[(rows,)](values, indices, out, splits, triton.next_power_of_2(splits))
+    return out
+
+
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
@@ -65,9 +82,34 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
-    # the group-agreed capacity and trim the logits back (no _sample_sequential
-    # override, upstream sampling logic untouched).
+    # the group-agreed capacity and trim the logits back. The greedy fast path
+    # below consumes those trimmed logits without changing the Markov chain.
     _lmhead_tp_sample_draft_supported = True
+
+    def _sample_logits(
+        self,
+        logits: torch.Tensor,
+        idx_map: torch.Tensor,
+        sample_pos: torch.Tensor,
+        step: int,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # Upstream greedy_argmax uses separate NaN masking and reduction on NPU.
+        # Keep sampling, acceptance prediction and other layouts on the upstream path.
+        if (
+            not self.use_a3_mla_sink
+            or not self.use_dcp
+            or self.draft_logits is not None
+            or self.acceptance_estimator is not None
+            or bias is not None
+            or logits.dtype != torch.bfloat16
+            or logits.ndim != 2
+            or logits.stride(1) != 1
+            or logits.shape[1] < 16384
+            or logits.shape[0] == 0
+        ):
+            return super()._sample_logits(logits, idx_map, sample_pos, step, bias)
+        return self.model.map_draft_to_target(_greedy_argmax(logits))
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.

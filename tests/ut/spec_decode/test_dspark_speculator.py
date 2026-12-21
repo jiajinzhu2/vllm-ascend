@@ -351,3 +351,23 @@ def test_mla_dcp_draft_uses_exact_device_lengths(monkeypatch, use_flashmla):
     else:
         torch.testing.assert_close(lengths, torch.tensor([11, 23, 0], dtype=torch.int32))
     spec.dcp_manager.prepare_draft_dcp_metadata_inputs.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["greedy", "probabilistic", "adaptive", "non_dcp", "non_a3", "strided", "small"])
+def test_dspark_greedy_sampling_preserves_upstream_paths(mode, monkeypatch):
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.use_a3_mla_sink = mode != "non_a3"
+    spec.use_dcp = mode != "non_dcp"
+    spec.draft_logits = torch.empty(1) if mode == "probabilistic" else None
+    spec.acceptance_estimator = object() if mode == "adaptive" else None
+    spec.model = SimpleNamespace(map_draft_to_target=lambda ids: ids + 7)
+    logits = torch.zeros((2, 32768), dtype=torch.bfloat16)
+    if mode == "strided":
+        logits = logits[:, ::2]
+    elif mode == "small":
+        logits = logits[:, :128]
+    tokens = torch.tensor([12, 42])
+    monkeypatch.setattr(dspark_module, "_greedy_argmax", lambda x: tokens)
+    monkeypatch.setattr(DSparkSpeculator, "_sample_logits", lambda *args: tokens)
+    actual = spec._sample_logits(logits, torch.arange(2), torch.arange(2), 0)
+    torch.testing.assert_close(actual, tokens + 7 if mode == "greedy" else tokens)
